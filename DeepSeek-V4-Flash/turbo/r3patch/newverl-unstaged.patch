@@ -1,0 +1,546 @@
+diff --git a/tests/workers/engine/test_fsdp_turbo_native_cp_inputs_on_cpu.py b/tests/workers/engine/test_fsdp_turbo_native_cp_inputs_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..af59400d4df4e4157106da4a20665365fa5ae7d7
+--- /dev/null
++++ b/tests/workers/engine/test_fsdp_turbo_native_cp_inputs_on_cpu.py
+@@ -0,0 +1,57 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++# Licensed under the Apache License, Version 2.0.
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++from tensordict import TensorDict
++
++from verl.utils.tensor import tensordict_utils as tu
++from verl.workers.engine.fsdp import fsdp_turbo_impl
++
++
++@pytest.mark.parametrize("model_type,cp_size,expect_cu", [
++    ("deepseek_v4", 4, False),
++    ("deepseek_v4", 1, True),
++    ("other_model", 4, True),
++])
++def test_native_cp_does_not_receive_global_packed_boundaries(monkeypatch, model_type, cp_size, expect_cu):
++    """Build the Turbo wrapper, then exercise actual packing with unequal documents."""
++    import fsdp_turbo.fsdp_turbo as turbo_module
++
++    class PackedModel(torch.nn.Module):
++        def forward(self, input_ids, cu_seqlens=None):
++            return input_ids
++
++    module = PackedModel()
++    engine = object.__new__(fsdp_turbo_impl.FSDPTurboEngineWithLMHead)
++    engine.rank = 0
++    engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
++    engine.fsdp_turbo_config = object()
++    engine.engine_config = SimpleNamespace(offload_policy=False, forward_only=False)
++    engine._parallel_state = SimpleNamespace(get_cp_group_size=lambda: cp_size)
++    # The parent builder already detected the explicit cu_seqlens argument.
++    engine.pass_packed_cu_seqlens = True
++    monkeypatch.setenv("VERL_DSV4_STREAMING_LOAD", "0")
++    monkeypatch.setattr(turbo_module, "FSDPTurbo", lambda config, model: SimpleNamespace(model=model))
++    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", lambda *args: None)
++    engine.module = engine._build_fsdp_module(module)
++    engine.pad_to_length = False
++    engine.mode = "train"
++    # Isolate the global-boundary decision from distributed collectives.
++    engine.use_ulysses_sp = False
++    engine.ulysses_sequence_parallel_size = 1
++    rows = [torch.arange(5), torch.arange(3), torch.arange(2)]
++    data = TensorDict({
++        "input_ids": torch.nested.as_nested_tensor(rows, layout=torch.jagged),
++        "position_ids": torch.nested.as_nested_tensor(rows, layout=torch.jagged),
++        "response_mask": torch.nested.as_nested_tensor([torch.ones_like(row) for row in rows], layout=torch.jagged),
++    }, batch_size=[3])
++    tu.assign_non_tensor(data, use_remove_padding=True, enable_routing_replay=False, temperature=1.0)
++    inputs, _ = engine.prepare_model_inputs(data)
++    assert ("cu_seqlens" in inputs) is expect_cu
++    assert ("cu_seqlens_cpu" in inputs) is expect_cu
++    if expect_cu:
++        assert inputs["cu_seqlens"].tolist() == [0, 5, 8, 10]
++    assert inputs["position_ids"].tolist() == [[0, 1, 2, 3, 4, 0, 1, 2, 0, 1]]
+diff --git a/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py b/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..174e4ddf39d72e9b6413c0f7ace7c5cdd88d39ce
+--- /dev/null
++++ b/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py
+@@ -0,0 +1,283 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++from tensordict import TensorDict
++
++from verl.utils.tensor import tensordict_utils as tu
++from verl.workers.engine.fsdp.fsdp_turbo_impl import FSDPTurboEngineWithLMHead
++
++
++def _nested(rows):
++    return torch.nested.as_nested_tensor(rows, layout=torch.jagged)
++
++
++def _batch_and_engine():
++    ids = [torch.arange(5), torch.arange(3), torch.arange(2)]
++    route_rows = [torch.arange(row.numel() * 6, dtype=torch.int16).view(-1, 3, 2) for row in ids]
++    # Simulate vLLM unrecorded last token and synthetic filler sample (all-zero rows).
++    route_rows[0][-1] = 0
++    route_rows[1][-1] = 0
++    route_rows[2][:] = 0
++    data = TensorDict(
++        {
++            "input_ids": _nested(ids),
++            "position_ids": _nested(ids),
++            "routed_experts": _nested(route_rows),
++            "response_mask": _nested([torch.ones(2), torch.ones(1), torch.zeros(1)]),
++        },
++        batch_size=[3],
++    )
++    tu.assign_non_tensor(data, use_remove_padding=True, enable_routing_replay=True, temperature=1.0)
++    engine = object.__new__(FSDPTurboEngineWithLMHead)
++    engine.pad_to_length = False
++    engine.mode = "train"
++    engine.use_ulysses_sp = False
++    engine.ulysses_sequence_parallel_size = 1
++    engine.engine_config = SimpleNamespace(router_replay={"mode": "R3"})
++    return data, engine, route_rows
++
++
++@pytest.mark.parametrize("pad_to_length", [None, 12])
++def test_packed_mode_aligns_and_appends_minus_one_pad_suffix(pad_to_length):
++    data, engine, route_rows = _batch_and_engine()
++    engine.pad_to_length = bool(pad_to_length)
++    engine.pad_to_length_bucket = pad_to_length or 0
++
++    inputs, output_args = engine.prepare_model_inputs(data)
++    expected_len = pad_to_length or 10
++    assert inputs["input_ids"].shape == (1, expected_len)
++    assert output_args["pad_size"] == (expected_len - 10)
++
++    packed = inputs["routed_experts"]
++    assert packed.shape == (1, expected_len, 3, 2)
++    assert packed.dtype == torch.int32
++    expected_valid = torch.cat(route_rows, dim=0).int()
++    torch.testing.assert_close(packed[0, :10], expected_valid)
++    if pad_to_length:
++        assert (packed[0, 10:] == -1).all()
++
++
++def test_packed_mode_cp_slices_non_vlm_and_keeps_global_for_vlm(monkeypatch):
++    data, engine, route_rows = _batch_and_engine()
++    engine.use_ulysses_sp = True
++    engine.ulysses_sequence_parallel_size = 2
++    engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 1)
++
++    # Non-VLM: super() already sliced input_ids to local shard length 5.
++    monkeypatch.setattr(
++        FSDPTurboEngineWithLMHead.__bases__[0],
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 5), dtype=torch.long)}, {"pad_size": 0}),
++    )
++    inputs_text, _ = engine.prepare_model_inputs(data)
++    expected_all = torch.cat(route_rows, dim=0).int()
++    assert inputs_text["routed_experts"].shape == (1, 5, 3, 2)
++    torch.testing.assert_close(inputs_text["routed_experts"][0], expected_all[5:10])
++
++    # VLM: super() keeps global length 10 so FSDPTurbo slices post-embedding.
++    monkeypatch.setattr(
++        FSDPTurboEngineWithLMHead.__bases__[0],
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 10), dtype=torch.long)}, {"pad_size": 0}),
++    )
++    inputs_vlm, _ = engine.prepare_model_inputs(data)
++    assert inputs_vlm["routed_experts"].shape == (1, 10, 3, 2)
++    torch.testing.assert_close(inputs_vlm["routed_experts"][0], expected_all)
++
++
++def test_disabled_or_invalid_inputs():
++    data, engine, _ = _batch_and_engine()
++    routes = data.pop("routed_experts")
++    tu.assign_non_tensor(data, enable_routing_replay=False)
++    inputs, _ = engine.prepare_model_inputs(data)
++    assert "routed_experts" not in inputs
++
++    tu.assign_non_tensor(data, enable_routing_replay=True)
++    with pytest.raises(ValueError, match="requires routed_experts"):
++        engine.prepare_model_inputs(data)
++
++    data["routed_experts"] = _nested([row[:-1] for row in routes.unbind()])
++    with pytest.raises(ValueError, match="absolute input token"):
++        engine.prepare_model_inputs(data)
++
++
++@pytest.mark.parametrize("router_replay_cfg", [{"mode": "R3"}, SimpleNamespace(mode="R3")])
++def test_init_turbo_config_accepts_dict_and_dataclass_router_replay(monkeypatch, router_replay_cfg):
++    pytest.importorskip("fsdp_turbo.fsdp_turbo_config")
++    parallel_state_mod = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
++    device_mod = pytest.importorskip("fsdp_turbo.utils.device")
++
++    monkeypatch.setattr(device_mod, "set_accelerator_compatible", lambda: None)
++    monkeypatch.setattr(parallel_state_mod, "init_parallel_state", lambda _cfg: None)
++    monkeypatch.setattr(
++        parallel_state_mod,
++        "get_parallel_state",
++        lambda: SimpleNamespace(get_cp_group_size=lambda: 1),
++    )
++
++    engine = object.__new__(FSDPTurboEngineWithLMHead)
++    engine.engine_config = SimpleNamespace(
++        turbo_config={
++            "distributed": {
++                "router_replay_plan": {
++                    "apply_modules": ["model.layers.{*}.mlp.gate"],
++                    "num_experts": 4,
++                }
++            }
++        },
++        offload_policy=False,
++        forward_only=False,
++        router_replay=router_replay_cfg,
++    )
++    engine._init_turbo_config()
++    assert engine.fsdp_turbo_config.distributed.router_replay_plan.mode == "rollout_routing_replay"
++
++
++def test_prepare_model_inputs_uses_ulysses_parallel_group_rank_when_present(monkeypatch):
++    """Pure verl Ulysses SP must slice routes with ulysses_parallel_group rank, not _parallel_state.get_cp_rank()."""
++    from verl.workers.engine.fsdp import transformer_impl
++
++    data, engine, route_rows = _batch_and_engine()
++    expected_all = torch.cat(route_rows, dim=0).to(torch.int32)
++    engine.use_ulysses_sp = True
++    engine.ulysses_sequence_parallel_size = 2
++    fake_group = object()
++    engine.ulysses_parallel_group = fake_group
++    # Simulate pure verl Ulysses SP where FSDPTurbo's own CP size is 1 (get_cp_rank() == 0),
++    # while verl's Ulysses SP group reports rank 1.
++    engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 0)
++    monkeypatch.setattr(
++        torch.distributed,
++        "get_rank",
++        lambda group=None: 1 if group is fake_group else 0,
++    )
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 6), dtype=torch.long)}, {"pad_size": 2}),
++    )
++
++    inputs, _ = engine.prepare_model_inputs(data)
++    expected_padded = torch.cat((expected_all, torch.full((2, 3, 2), -1, dtype=torch.int32)), dim=0)
++    torch.testing.assert_close(inputs["routed_experts"][0], expected_padded[6:])
++
++
++def test_prepare_model_inputs_rejects_cp_non_divisible_and_non_nested_mismatch(monkeypatch):
++    from verl.workers.engine.fsdp import transformer_impl
++
++    data, engine, _ = _batch_and_engine()
++    # Non-divisible by cp_size=3 (total length 10 + pad_size 0 = 10).
++    engine.use_ulysses_sp = True
++    engine.ulysses_sequence_parallel_size = 3
++    engine.ulysses_parallel_group = None
++    engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 0)
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 4), dtype=torch.long)}, {"pad_size": 0}),
++    )
++    with pytest.raises(ValueError, match="not divisible by CP/SP size"):
++        engine.prepare_model_inputs(data)
++
++    # Non-nested routes with mismatched token count vs packed input_ids.
++    data2, engine2, _ = _batch_and_engine()
++    data2["routed_experts"] = torch.zeros((3, 3, 3, 2), dtype=torch.int16)  # 9 tokens != 10 packed tokens
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 10), dtype=torch.long)}, {"pad_size": 0}),
++    )
++    with pytest.raises(ValueError, match="does not match packed input_ids length"):
++        engine2.prepare_model_inputs(data2)
++
++
++def test_init_turbo_config_rejects_unsupported_mode_and_handles_forward_only_and_mismatch(monkeypatch):
++    pytest.importorskip("fsdp_turbo.fsdp_turbo_config")
++    parallel_state_mod = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
++    device_mod = pytest.importorskip("fsdp_turbo.utils.device")
++
++    monkeypatch.setattr(device_mod, "set_accelerator_compatible", lambda: None)
++    monkeypatch.setattr(parallel_state_mod, "init_parallel_state", lambda _cfg: None)
++    monkeypatch.setattr(
++        parallel_state_mod,
++        "get_parallel_state",
++        lambda: SimpleNamespace(get_cp_group_size=lambda: 1),
++    )
++
++    def _make_engine(router_replay, turbo_mode="disabled", forward_only=False):
++        engine = object.__new__(FSDPTurboEngineWithLMHead)
++        engine.engine_config = SimpleNamespace(
++            turbo_config={
++                "distributed": {
++                    "router_replay_plan": {
++                        "mode": turbo_mode,
++                        "apply_modules": ["model.layers.{*}.mlp.gate"],
++                        "num_experts": 4,
++                    }
++                }
++            },
++            offload_policy=False,
++            forward_only=forward_only,
++            router_replay=router_replay,
++        )
++        return engine
++
++    # Unsupported verl mode (R2) fails fast with a clear fsdp_turbo error.
++    with pytest.raises(ValueError, match="only supports 'disabled' or 'R3'"):
++        _make_engine({"mode": "R2"})._init_turbo_config()
++
++    # Ref worker (forward_only=True) inheriting enabled turbo_config disables router_replay_plan cleanly.
++    ref_engine = _make_engine(router_replay=None, turbo_mode="rollout_routing_replay", forward_only=True)
++    ref_engine._init_turbo_config()
++    assert ref_engine.fsdp_turbo_config.distributed.router_replay_plan.mode == "disabled"
++
++    # Actor worker with enabled turbo_config but disabled verl router_replay fails fast.
++    actor_engine = _make_engine(router_replay={"mode": None}, turbo_mode="rollout_routing_replay", forward_only=False)
++    with pytest.raises(ValueError, match="router_replay.mode is 'disabled'"):
++        actor_engine._init_turbo_config()
++
++
++def test_to_cpu_and_optimizer_step_call_turbo_on_step_end(monkeypatch):
++    clip_grads_mod = pytest.importorskip("fsdp_turbo.training.clip_grads")
++    from verl.workers.engine.fsdp import transformer_impl
++
++    calls = []
++    engine = object.__new__(FSDPTurboEngineWithLMHead)
++    engine._turbo = SimpleNamespace(on_step_end=lambda: calls.append("on_step_end"))
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead, "to", lambda self, **kw: calls.append(("to", kw["device"]))
++    )
++
++    engine.to("cuda")
++    assert calls == [("to", "cuda")]
++    engine.to("cpu")
++    assert calls == [("to", "cuda"), "on_step_end", ("to", "cpu")]
++
++    # optimizer_step must also trigger _turbo.on_step_end() on both normal and non-finite grad paths.
++    param = torch.nn.Parameter(torch.zeros(1))
++    engine.module = SimpleNamespace(parameters=lambda: iter([param]))
++    engine.optimizer_config = SimpleNamespace(clip_grad=1.0)
++    engine.optimizer = SimpleNamespace(
++        step=lambda: calls.append("opt_step"),
++        zero_grad=lambda: calls.append("opt_zero"),
++    )
++    engine.scaler = None
++    monkeypatch.setattr(clip_grads_mod, "clip_grad_norm", lambda model, max_norm: 0.5)
++    calls.clear()
++    assert engine.optimizer_step() == pytest.approx(0.5)
++    assert calls == ["opt_step", "on_step_end"]
+diff --git a/verl/workers/engine/fsdp/fsdp_turbo_impl.py b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+index a99b061a8fc7cf4ef7a085f6d35ffe9041ff7d12..1710336325d4d9eaba111aa204bea59f74ccf943 100644
+--- a/verl/workers/engine/fsdp/fsdp_turbo_impl.py
++++ b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+@@ -13,9 +13,15 @@
+ # limitations under the License.
+ 
+ import gc
++from collections.abc import Mapping
++from copy import deepcopy
++from dataclasses import asdict
+ import os
+ 
+ import torch
++from omegaconf import OmegaConf
++
++from verl.utils.tensor import tensordict_utils as tu
+ 
+ from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
+ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
+@@ -56,10 +62,33 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         from fsdp_turbo.utils.device import set_accelerator_compatible
+ 
+         set_accelerator_compatible()
+-        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
+-        self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
++        raw_config = self.engine_config.turbo_config
++        turbo_config = OmegaConf.to_container(raw_config, resolve=True) if OmegaConf.is_config(raw_config) else deepcopy(raw_config)
++        distributed = turbo_config.setdefault("distributed", {})
++        plan = distributed.get("router_replay_plan") or {}
++        distributed["router_replay_plan"] = plan
++        rr_config = getattr(self.engine_config, "router_replay", None) or {}
++        rr_mode = (
++            rr_config.get("mode", "disabled")
++            if isinstance(rr_config, Mapping) or OmegaConf.is_config(rr_config)
++            else getattr(rr_config, "mode", "disabled")
++        ) or "disabled"
++        if rr_mode not in ("disabled", "R3"):
++            raise ValueError(f"fsdp_turbo only supports 'disabled' or 'R3'; got {rr_mode!r}")
++        if rr_mode != "disabled":
++            plan["mode"] = "rollout_routing_replay"
++        elif plan.get("mode", "disabled") != "disabled":
++            if self.engine_config.forward_only:
++                plan["mode"] = "disabled"
++            else:
++                raise ValueError("router_replay.mode is 'disabled' while turbo router_replay_plan is enabled; set actor mode to R3.")
++        distributed.setdefault("fsdp_plan", {})["cpu_offload"] = (
+             self.engine_config.offload_policy or self.engine_config.forward_only
+         )
++        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, turbo_config)
++        from fsdp_turbo.ops.registry import set_ops_backend_config
++
++        set_ops_backend_config(self.fsdp_turbo_config.ops)
+         init_parallel_state(self.fsdp_turbo_config)
+         self._parallel_state = get_parallel_state()
+         if self._is_cp_enabled():
+@@ -72,6 +101,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         import verl.utils.tensor.model as verl_model_utils
+ 
+         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
++        self.model_config.hf_config.ops = asdict(self.fsdp_turbo_config.ops)
+         model_name = self.fsdp_turbo_config.model.model_name_or_path
+         if not model_name:
+             model_name = self.model_config.hf_config.model_type
+@@ -100,9 +130,14 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         # rank on meta until the final local shards can be filled directly.
+         streaming = _deepseek_streaming_requested(self.model_config)
+         full_state = module.state_dict() if not streaming and self.rank == 0 else {}
+-        module = FSDPTurbo(self.fsdp_turbo_config, module).model
+-        self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
+-            module
++        self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
++        module = self._turbo.model
++        native_deepseek_cp = self.model_config.hf_config.model_type == "deepseek_v4" and self._is_cp_enabled()
++        # Native DeepSeek-V4 CP reconstructs document boundaries from position_ids.
++        # Global packed boundaries select the CP-disabled TND/compression path and
++        # add an extra output dimension, so they must not reach CP attention.
++        self.pass_packed_cu_seqlens = not native_deepseek_cp and (
++            getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(module)
+         )
+         offload_policy = None
+         if self.engine_config.offload_policy or self.engine_config.forward_only:
+@@ -135,6 +170,61 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+ 
+         return module
+ 
++    def prepare_model_inputs(self, micro_batch):
++        model_inputs, output_args = super().prepare_model_inputs(micro_batch)
++        if not tu.get_non_tensor_data(micro_batch, "enable_routing_replay", default=False):
++            return model_inputs, output_args
++
++        routes = micro_batch.get("routed_experts")
++        if routes is None:
++            raise ValueError(
++                "Rollout routing replay requires routed_experts from rollout.enable_rollout_routing_replay=True"
++            )
++        input_ids = micro_batch["input_ids"]
++        if routes.is_nested:
++            if (
++                routes.ndim != 4
++                or not input_ids.is_nested
++                or not torch.equal(routes.offsets().to(input_ids.offsets().device), input_ids.offsets())
++            ):
++                raise ValueError(
++                    "Rollout routing replay requires routed_experts aligned with the absolute input token positions"
++                )
++        elif routes.ndim < 3:
++            raise ValueError(
++                "Rollout routing replay requires routed_experts with at least 3 dimensions (..., num_layers, top_k)"
++            )
++
++        packed_tokens = model_inputs["input_ids"]
++        targets = (routes.values() if routes.is_nested else routes.reshape(-1, *routes.shape[-2:])).to(
++            device=packed_tokens.device, dtype=torch.int32
++        )
++        pad_size = int(output_args.get("pad_size", 0))
++        if pad_size:
++            targets = torch.cat((targets, targets.new_full((pad_size, *targets.shape[1:]), -1)), dim=0)
++        # Non-VLM CP already sliced input_ids; VLM slices post-embedding inside FSDPTurbo.
++        if self.use_ulysses_sp and packed_tokens.shape[1] != targets.shape[0]:
++            cp_size = self.ulysses_sequence_parallel_size
++            if targets.shape[0] % cp_size != 0:
++                raise ValueError(
++                    f"Rollout routing replay routes length ({targets.shape[0]}) is not divisible by "
++                    f"CP/SP size ({cp_size})."
++                )
++            if getattr(self, "ulysses_parallel_group", None) is not None:
++                cp_rank = torch.distributed.get_rank(self.ulysses_parallel_group)
++            else:
++                cp_rank = self._parallel_state.get_cp_rank()
++            chunk = targets.shape[0] // cp_size
++            targets = targets.narrow(0, cp_rank * chunk, chunk).contiguous()
++        if packed_tokens.shape[1] != targets.shape[0]:
++            raise ValueError(
++                f"Rollout routing replay routes length ({targets.shape[0]}) does not match "
++                f"packed input_ids length ({packed_tokens.shape[1]})."
++            )
++        model_inputs["routed_experts"] = targets.unsqueeze(0)
++        return model_inputs, output_args
++
++
+     def _is_cp_enabled(self):
+         return self._parallel_state.get_cp_group_size() > 1
+ 
+@@ -205,16 +295,26 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
+         grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
+ 
+-        if scaler is not None:
+-            # scaler handles inf/nan skipping internally via _check_inf_per_device.
+-            scaler.step(self.optimizer)
+-            scaler.update()
+-        else:
+-            # if grad_norm is not finite, skip the update
+-            if not torch.isfinite(grad_norm):
+-                print(f"WARN: grad_norm is not finite: {grad_norm}")
+-                self.optimizer.zero_grad()
++        try:
++            if scaler is not None:
++                # scaler handles inf/nan skipping internally via _check_inf_per_device.
++                scaler.step(self.optimizer)
++                scaler.update()
+             else:
+-                self.optimizer.step()
++                # if grad_norm is not finite, skip the update
++                if not torch.isfinite(grad_norm):
++                    print(f"WARN: grad_norm is not finite: {grad_norm}")
++                    self.optimizer.zero_grad()
++                else:
++                    self.optimizer.step()
++        finally:
++            if getattr(self, "_turbo", None) is not None:
++                self._turbo.on_step_end()
+ 
+         return grad_norm.item()
++
++    def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
++        if device == "cpu" and getattr(self, "_turbo", None) is not None:
++            self._turbo.on_step_end()
++        return super().to(device=device, model=model, optimizer=optimizer, grad=grad)
++
+diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
+index 5e2a2e4a80b67ea3dcd53e642beedd55e6cfd26c..d5611b7dd468b13104a6060ed819a6c48d0fd237 100644
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -550,6 +550,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+         actor_strategy = self.config.actor.strategy
+         if actor_strategy == "megatron":
+             rr_mode = self.config.actor.megatron.router_replay.mode
++        elif actor_strategy == "fsdp_turbo":
++            rr_mode = (self.config.actor.fsdp_config.get("router_replay") or {}).get("mode") or "disabled"
+         elif actor_strategy == "veomni":
+             rr_mode = self.config.actor.veomni.router_replay.mode
+         else:
